@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ascender-galaxy-proxy-config
+  namespace: ascender
+data:
+  DEBUG: "false"
+  LOG_FORMAT: "text"
+  QUERY_CACHE_EXPIRE: "1"
+  ARTIFACT_CACHE_EXPIRE: "30"
+  TRUSTED_PROXIES: ""
+  URL: "https://galaxy-proxy.example.com"
+  UPSTREAM_BASEURL: "https://galaxy.ansible.com"
+  CLEAR_CACHE_ON_START: "0"
+  MEM_CACHE_SIZE: "2000"
+  HTTP_PROXY: ""
+  # Local authentication, not forwarded to Ansible Galaxy
+  # Leaving unset to accept all requests without authentication
+  GALAXY_API_TOKEN: ""

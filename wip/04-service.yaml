@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: ascender-galaxy-proxy
+  namespace: ascender
+spec:
+  type: LoadBalancer
+  selector:
+    app: ascender-galaxy-proxy
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
