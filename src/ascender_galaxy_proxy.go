@@ -626,7 +626,7 @@ func isHopByHopHeader(name string) bool {
     return hopByHopHeaders[name]
 }
 
-// upstreamReachable performs a single cheap HEAD probe; returns true if the host replies with any HTTP status.
+// upstreamReachable performs a single cheap HEAD probe; returns true only if the host replies with a 2xx status.
 func upstreamReachable(client *http.Client, url string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -636,8 +636,14 @@ func upstreamReachable(client *http.Client, url string) bool {
 		return false
 	}
 
-	_, err = client.Do(req)
-	return err == nil
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+
+	// Treat any non‑2xx response as unreachable for stale‑serve purposes.
+	return resp.StatusCode >= 200 && resp.StatusCode < 300
 }
 
 // isUpstreamReachable returns whether the single upstream is reachable,
