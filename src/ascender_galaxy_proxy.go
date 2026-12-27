@@ -778,24 +778,30 @@ func (g *GalaxyProxy) fetchAndCache(upstreamURL string, fhash string, fdir strin
     if fileInfo, err := os.Stat(fname); err == nil {
         fileAge := time.Since(fileInfo.ModTime())
         if fileAge > g.queryCacheExpire {
-            // STALE_IF_UNAVAILABLE: serve stale content if upstream is down
-            if g.staleIfUnavailable && !g.isUpstreamReachable(upstreamURL) {
-                t := time.Now()
-                var resp GalaxyResponse
-                if byteValue, readErr := os.ReadFile(fname); readErr == nil {
-                    if json.Unmarshal(byteValue, &resp) == nil && resp.Url != "" {
-                        slog.Info("Serving stale API response (upstream unreachable)", "url", upstreamURL)
-                        resp.Body = g.rewriteBodyURLs(resp.Body, g.baseURL)
-                        g.addResponseTime("cache_hit", time.Since(t).Seconds())
-                        g.incrementMetric("stale_served")
-                        return resp
+            if g.staleIfUnavailable {
+                if !g.isUpstreamReachable(upstreamURL) {
+                    // HEAD probe says upstream is unreachable: serve stale.
+                    t := time.Now()
+                    var resp GalaxyResponse
+                    if byteValue, readErr := os.ReadFile(fname); readErr == nil {
+                        if json.Unmarshal(byteValue, &resp) == nil && resp.Url != "" {
+                            slog.Info("Serving stale API response (upstream unreachable)", "url", upstreamURL)
+                            resp.Body = g.rewriteBodyURLs(resp.Body, g.baseURL)
+                            g.addResponseTime("cache_hit", time.Since(t).Seconds())
+                            g.incrementMetric("stale_served")
+                            return resp
+                        }
                     }
+                    slog.Warn("Could not read stale cache file, re-fetching", "path", fname)
                 }
-                slog.Warn("Could not read stale cache file, re-fetching", "path", fname)
+                // Upstream is reachable per HEAD probe: do NOT delete the
+                // cache file; fall through to the upstream fetch and keep
+                // the stale file as a fallback if the fetch fails.
+            } else {
+                slog.Info("Disk cache expired", "url", upstreamURL, "path", fname)
+                g.incrementMetric("expire")
+                _ = os.Remove(fname)
             }
-            slog.Info("Disk cache expired", "url", upstreamURL, "path", fname)
-            g.incrementMetric("expire")
-            _ = os.Remove(fname)
         } else {
             t := time.Now()
             if byteValue, err := os.ReadFile(fname); err != nil {
@@ -832,6 +838,18 @@ func (g *GalaxyProxy) fetchAndCache(upstreamURL string, fhash string, fdir strin
         slog.Error("Error fetching upstream", "url", upstreamURL, "error", err)
         g.addResponseTime("upstream", time.Since(t1).Seconds())
         g.incrementMetric("upstream_no_response")
+        if g.staleIfUnavailable {
+            if byteValue, readErr := os.ReadFile(fname); readErr == nil {
+                var resp GalaxyResponse
+                if json.Unmarshal(byteValue, &resp) == nil && resp.Url != "" {
+                    slog.Info("Serving stale API response (upstream network error)", "url", upstreamURL)
+                    resp.Body = g.rewriteBodyURLs(resp.Body, g.baseURL)
+                    g.addResponseTime("cache_hit", time.Since(t1).Seconds())
+                    g.incrementMetric("stale_served")
+                    return resp
+                }
+            }
+        }
         return GalaxyResponse{Code: 502}
     }
     defer func() { _ = uresp.Body.Close() }()
@@ -855,7 +873,31 @@ func (g *GalaxyProxy) fetchAndCache(upstreamURL string, fhash string, fdir strin
         g.addResponseTime("upstream", time.Since(t1).Seconds())
         if readErr != nil {
             slog.Error("Error reading upstream error body", "url", upstreamURL, "error", readErr)
+            if g.staleIfUnavailable {
+                if byteValue, readErr2 := os.ReadFile(fname); readErr2 == nil {
+                    var resp GalaxyResponse
+                    if json.Unmarshal(byteValue, &resp) == nil && resp.Url != "" {
+                        slog.Info("Serving stale API response (upstream returned error)", "url", upstreamURL)
+                        resp.Body = g.rewriteBodyURLs(resp.Body, g.baseURL)
+                        g.addResponseTime("cache_hit", time.Since(t1).Seconds())
+                        g.incrementMetric("stale_served")
+                        return resp
+                    }
+                }
+            }
             return GalaxyResponse{Code: uresp.StatusCode}
+        }
+        if g.staleIfUnavailable {
+            if byteValue, readErr2 := os.ReadFile(fname); readErr2 == nil {
+                var resp GalaxyResponse
+                if json.Unmarshal(byteValue, &resp) == nil && resp.Url != "" {
+                    slog.Info("Serving stale API response (upstream returned error)", "url", upstreamURL)
+                    resp.Body = g.rewriteBodyURLs(resp.Body, g.baseURL)
+                    g.addResponseTime("cache_hit", time.Since(t1).Seconds())
+                    g.incrementMetric("stale_served")
+                    return resp
+                }
+            }
         }
         return GalaxyResponse{Code: uresp.StatusCode, Body: errBody}
     }
@@ -1269,20 +1311,26 @@ func (g *GalaxyProxy) ArtifactHandler(c *gin.Context) {
     if fileInfo, err := os.Stat(fpath); err == nil {
         fileAge := time.Since(fileInfo.ModTime())
         if fileAge > g.artifactCacheExpire {
-            // STALE_IF_UNAVAILABLE: serve stale artifact if upstream is down
-            if g.staleIfUnavailable && !g.isUpstreamReachable(downloadURL) {
-                if byteValue, readErr := os.ReadFile(fpath); readErr == nil && len(byteValue) > 0 {
-                    slog.Info("Serving stale artifact (upstream unreachable)", "path", fpath)
-                    c.Writer.WriteHeader(200)
-                    c.Writer.Write(byteValue)
-                    c.Writer.Flush()
-                    g.incrementMetric("stale_served")
-                    return
+            if g.staleIfUnavailable {
+                if !g.isUpstreamReachable(downloadURL) {
+                    // HEAD probe says upstream is unreachable: serve stale.
+                    if byteValue, readErr := os.ReadFile(fpath); readErr == nil && len(byteValue) > 0 {
+                        slog.Info("Serving stale artifact (upstream unreachable)", "path", fpath)
+                        c.Writer.WriteHeader(200)
+                        c.Writer.Write(byteValue)
+                        c.Writer.Flush()
+                        g.incrementMetric("stale_served")
+                        return
+                    }
+                    slog.Warn("Could not read stale artifact file, re-downloading", "path", fpath)
                 }
-                slog.Warn("Could not read stale artifact file, re-downloading", "path", fpath)
+                // Upstream reachable per HEAD: keep the cache file as fallback;
+                // do NOT remove it now; the download block will decide later.
+            } else {
+                // default: remove file
+                slog.Info("Artifact cache expired", "path", fpath)
+                _ = os.Remove(fpath)
             }
-            slog.Info("Artifact cache expired", "path", fpath)
-            _ = os.Remove(fpath)
         } else {
             slog.Info("Artifact cache hit", "path", fpath)
             c.File(fpath)
@@ -1296,6 +1344,16 @@ func (g *GalaxyProxy) ArtifactHandler(c *gin.Context) {
     resp, err := g.httpClient.Get(downloadURL)
     if err != nil {
         slog.Error("Error downloading artifact", "url", downloadURL, "error", err)
+        if g.staleIfUnavailable {
+            if byteValue, readErr := os.ReadFile(fpath); readErr == nil && len(byteValue) > 0 {
+                slog.Info("Serving stale artifact (upstream network error)", "path", fpath)
+                c.Writer.WriteHeader(200)
+                c.Writer.Write(byteValue)
+                c.Writer.Flush()
+                g.incrementMetric("stale_served")
+                return
+            }
+        }
         c.JSON(500, gin.H{"error": "Failed to download artifact"})
         return
     }
@@ -1304,6 +1362,16 @@ func (g *GalaxyProxy) ArtifactHandler(c *gin.Context) {
     // check HTTP status
     if resp.StatusCode != 200 {
         slog.Warn("Upstream returned error for artifact", "status", resp.StatusCode, "url", downloadURL)
+        if g.staleIfUnavailable {
+            if byteValue, readErr := os.ReadFile(fpath); readErr == nil && len(byteValue) > 0 {
+                slog.Info("Serving stale artifact (upstream returned error)", "path", fpath)
+                c.Writer.WriteHeader(200)
+                c.Writer.Write(byteValue)
+                c.Writer.Flush()
+                g.incrementMetric("stale_served")
+                return
+            }
+        }
         c.JSON(resp.StatusCode, gin.H{"error": "Upstream error"})
         return
     }
