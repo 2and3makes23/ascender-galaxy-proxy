@@ -163,6 +163,7 @@ type GalaxyProxy struct {
     artifactCacheExpire  time.Duration
     httpClient           *http.Client
     done                 chan struct{} // signals background goroutines to stop
+    ready                atomic.Bool // indicates proxy is fully initialized
 }
 
 // RawBytes is a []byte type that marshals/unmarshals as a JSON string
@@ -1429,6 +1430,9 @@ func main() {
 
     galaxyProxy.registerRoutes(r)
 
+    // Mark proxy as ready before starting the server
+    galaxyProxy.ready.Store(true)
+
     slog.Info("Server starting",
         "app", appName, "version", appVersion, "addr", "0.0.0.0:"+port)
 
@@ -1464,10 +1468,10 @@ func main() {
     // Signal background goroutines to stop
     close(galaxyProxy.done)
 
-    // Give outstanding requests 30 seconds to complete
-    ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-    defer cancel()
-    if err := srv.Shutdown(ctx); err != nil {
+    // Wait for in-flight requests to complete, then exit as early as possible.
+    // Kubernetes enforces terminationGracePeriodSeconds and sends SIGKILL if we
+    // don't exit in time; no app-side deadline is needed.
+    if err := srv.Shutdown(context.Background()); err != nil {
         slog.Error("Server forced to shutdown", "error", err)
     }
 
@@ -1481,6 +1485,13 @@ func (g *GalaxyProxy) registerRoutes(r *gin.Engine) {
     r.GET("/metrics", g.MetricsHandler)
     r.GET("/healthz", func(c *gin.Context) {
         c.String(200, "OK")
+    })
+    r.GET("/readyz", func(c *gin.Context) {
+        if g.ready.Load() {
+            c.String(200, "OK")
+        } else {
+            c.String(503, "Service not ready")
+        }
     })
 
     // Register upstream handler routes (sorted for a deterministic order)

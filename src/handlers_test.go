@@ -73,6 +73,26 @@ func TestHealthzRoute(t *testing.T) {
 	}
 }
 
+func TestReadyzRoute(t *testing.T) {
+	// Before proxy is ready, /readyz should return 503
+	g := newTestProxy(t)
+	w := httptest.NewRecorder()
+	newTestRouter(g).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+
+	if w.Code != http.StatusServiceUnavailable {
+		t.Errorf("ready response = %d, want 503 before ready", w.Code)
+	}
+
+	// After proxy is ready, /readyz should return 200
+	g.ready.Store(true)
+	w = httptest.NewRecorder()
+	newTestRouter(g).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+
+	if w.Code != http.StatusOK || w.Body.String() != "OK" {
+		t.Errorf("ready response = %d %q, want 200 OK", w.Code, w.Body.String())
+	}
+}
+
 func TestUnproxiedRoute(t *testing.T) {
 	w := httptest.NewRecorder()
 	newTestRouter(newTestProxy(t)).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/unproxied", nil))
